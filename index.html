@@ -2,72 +2,76 @@
 <html lang="es">
 <head>
   <script src="coi-serviceworker.js"></script>
-  <base href="https://cdn.jsdelivr.net/gh/lukiquieras-glitch/gt4-web@main/">
   <meta charset="utf-8">
   <title>Gran Turismo 4 Web</title>
   <style>
     html, body { margin: 0; padding: 0; overflow: hidden; height: 100%; width: 100%; background: black; color: white; font-family: sans-serif; }
     #canvas { width: 100vw; height: 100vh; display: block; }
-    #loading-text { position: absolute; top: 45%; width: 100%; text-align: center; font-size: 36px; font-weight: bold; }
+    #loading-text { position: absolute; top: 45%; width: 100%; text-align: center; font-size: 32px; font-weight: bold; }
   </style>
 </head>
 <body>
-  <div id="loading-text">CARGANDO GT4... 0.00 MB</div>
+  <div id="loading-text">CARGANDO MOTOR GT4...</div>
   <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
   <script>
     const loadingText = document.querySelector("#loading-text");
-    let loadedBytes = 0;
-    async function fetchPart(url) {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error("Error " + url);
-      const reader = res.body.getReader();
-      let chunks = [], received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.length; loadedBytes += value.length; chunks.push(value);
-        loadingText.textContent = "CARGANDO GT4... " + (loadedBytes / 1048576).toFixed(2) + " MB";
+    const PART_SIZE = 19922944;
+    const TOTAL_SIZE = 2263842816;
+
+    async function readVirtualRange(start, end) {
+      const p1 = Math.floor(start / PART_SIZE);
+      const p2 = Math.floor(end / PART_SIZE);
+      let bufs = [];
+      for (let p = p1; p <= p2; p++) {
+        const name = "disc.iso.part" + String(p).padStart(3, "0");
+        const res = await origFetch(name);
+        const ab = await res.arrayBuffer();
+        const s = (p === p1) ? (start % PART_SIZE) : 0;
+        const e = (p === p2) ? (end % PART_SIZE) + 1 : ab.byteLength;
+        bufs.push(new Uint8Array(ab.slice(s, e)));
       }
-      let buf = new Uint8Array(received), offset = 0;
-      for (let c of chunks) { buf.set(c, offset); offset += c.length; }
-      return buf.buffer;
+      const total = bufs.reduce((a, b) => a + b.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const b of bufs) { out.set(b, off); off += b.length; }
+      return out;
     }
-    async function mergeParts(prefix, count, pad) {
-      let urls = [];
-      for (let i = 0; i < count; i++) urls.push(prefix + String(i).padStart(pad, "0"));
-      const buffers = [];
-      for (let i = 0; i < urls.length; i += 3) {
-        const batch = await Promise.all(urls.slice(i, i + 3).map(u => fetchPart(u)));
-        buffers.push(...batch);
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async function(input, init) {
+      const url = (typeof input === "string") ? input : input.url;
+      if (url && url.includes("disc.iso")) {
+        const range = init && init.headers && (init.headers.Range || init.headers.range);
+        if (range) {
+          const m = /bytes=(\d+)-(\d*)/.exec(range);
+          const start = parseInt(m[1], 10);
+          const end = m[2] ? parseInt(m[2], 10) : Math.min(start + 65535, TOTAL_SIZE - 1);
+          const data = await readVirtualRange(start, end);
+          return new Response(data, {
+            status: 206,
+            headers: { "Content-Range": `bytes ${start}-${end}/${TOTAL_SIZE}`, "Content-Length": String(data.length) }
+          });
+        }
+        return new Response(new Uint8Array(0), { status: 200, headers: { "Content-Length": String(TOTAL_SIZE) } });
       }
-      return URL.createObjectURL(new Blob(buffers));
-    }
+      return origFetch(input, init);
+    };
+
     (async () => {
-      const [wasmUrl, discUrl] = await Promise.all([
-        mergeParts("ps2web.wasm.part", 2, 1),
-        mergeParts("disc.iso.part", 112, 3)
+      const [b0, b1] = await Promise.all([
+        origFetch("ps2web.wasm.part0").then(r => r.arrayBuffer()),
+        origFetch("ps2web.wasm.part1").then(r => r.arrayBuffer())
       ]);
-      const origFetch = window.fetch;
-      window.fetch = function(input, init) {
-        if (typeof input === "string" && input.includes("ps2web.wasm")) input = wasmUrl;
-        if (typeof input === "string" && input.includes("disc.iso")) input = discUrl;
-        return origFetch.call(this, input, init);
-      };
-      const origOpen = XMLHttpRequest.prototype.open;
-      XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-        if (typeof url === "string" && url.includes("ps2web.wasm")) url = wasmUrl;
-        if (typeof url === "string" && url.includes("disc.iso")) url = discUrl;
-        return origOpen.call(this, method, url, ...rest);
-      };
+      const wasmUrl = URL.createObjectURL(new Blob([b0, b1], { type: "application/wasm" }));
       window.Module = {
         canvas: document.getElementById("canvas"),
-        discUrl: discUrl,
-        locateFile: (path) => path.endsWith(".wasm") ? wasmUrl : path,
+        discUrl: "disc.iso",
+        locateFile: (p) => p.endsWith(".wasm") ? wasmUrl : p,
         onRuntimeInitialized: () => { loadingText.remove(); }
       };
-      const script = document.createElement("script");
-      script.src = "ps2web.js";
-      document.body.appendChild(script);
+      const s = document.createElement("script");
+      s.src = "ps2web.js";
+      document.body.appendChild(s);
     })();
   </script>
 </body>
